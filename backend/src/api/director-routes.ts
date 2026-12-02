@@ -32,6 +32,8 @@ export const decisionBody = z
   .strict();
 
 const linkBody = z.object({ accessToken: z.string().min(20).max(8192), mindId: z.string().min(1).max(100).optional() }).strict();
+const askBody = z.object({ fixtureId: z.number().int().positive(), accessToken: z.string().min(20).max(8192) }).strict();
+const askParams = z.object({ askId: z.string().uuid() });
 const keyParams = z.object({ keyId: z.string().uuid() });
 const fixtureParams = z.object({ id: z.coerce.number().int().positive() });
 const analystParams = z.object({ analystId: z.string().uuid() });
@@ -41,7 +43,8 @@ const fixturesQuery = z.object({ from: day.optional(), to: day.optional(), leagu
 
 /**
  * Mind directors (docs/ARCHITECTURE.md, "Mind directors").
- *   /v1/agency/mind/*  the owner (game session): link a Minds account, manage director keys
+ *   /v1/agency/mind/*  the owner (game session): link a Minds account, manage director keys,
+ *                      ask the Mind for a match's call ("Ask my Mind", Hello Minds messaging)
  *   /v1/director/*     the Mind's Skill (X-Director-Key): run the agency, make final calls
  */
 export function registerDirectorRoutes(
@@ -70,6 +73,13 @@ export function registerDirectorRoutes(
     reply.status(201);
     return director.newKey(user(req));
   });
+  // Ask my Mind: messages the Mind with the owner's Minds token; the Mind's answer is locked as its call.
+  app.post('/v1/agency/mind/ask', { preHandler: owner, config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req, reply) => {
+    const b = parseOrThrow(askBody, req.body);
+    reply.status(202);
+    return director.askMind(user(req), b.fixtureId, b.accessToken);
+  });
+  app.get('/v1/agency/mind/asks/:askId', { preHandler: owner }, async (req) => director.getAsk(user(req), parseOrThrow(askParams, req.params).askId));
   app.delete('/v1/agency/mind/keys/:keyId', { preHandler: owner }, async (req) => director.revokeKey(user(req), parseOrThrow(keyParams, req.params).keyId));
 
   // ── the Mind's API ───────────────────────────────────────────────────

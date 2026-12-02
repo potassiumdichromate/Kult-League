@@ -206,6 +206,8 @@ All `/v1` routes except sign-in and leaderboards need `Authorization: Bearer <se
 | DELETE | `/v1/agency/mind` | Unlink; revokes every key |
 | POST | `/v1/agency/mind/keys` | New director key (shown once) |
 | DELETE | `/v1/agency/mind/keys/:keyId` | Revoke a key |
+| POST | `/v1/agency/mind/ask` | `{fixtureId, accessToken}`: Ask my Mind. Messages the Mind over Hello Minds with the owner's Minds token; its answer is locked as its decision → `202 {ask}` |
+| GET | `/v1/agency/mind/asks/:askId` | That ask: `ASKING`, `ANSWERED`, `LOCKED` (with the prediction) or `FAILED` (with the reason) |
 | GET | `/v1/director/openapi.json` | Public: the spec the Mind builds its Skill from |
 | GET | `/v1/director/record` | The Mind's career record and the agency's standing |
 | GET | `/v1/director/agency`, `/talent`, `/fixtures`, `/fixtures/:id`, `/predictions` | As the owner's routes |
@@ -247,6 +249,8 @@ A player can hand the final call to their **Hello Minds** agent (a "Mind", by An
 | Record | Submitted to ai-infrastructure as `mind:<mindId>` (`POST /v1/football/fixtures/:id/submissions`, scope `football:submit`). Exact cards and corners go on the record as over/under 4.5 and 9.5. The record status becomes `recorded`, or `rejected` / `missed` with the reason. If the record is briefly unreachable the status stays `pending` and the worker submits it on its next run. The record is write-once, so a retry can never change it. |
 
 **What the Mind sees.** Its analysts' reports, squads, absences and its own research. It does not get the raw 0G forecast: that is what the analysts read, and handing it over would make hiring pointless. The forecast is used only after the fact, as the baseline on the record.
+
+**Ask my Mind** (`POST /v1/agency/mind/ask`). The owner can also ask their Mind for one match's call from the match room, with no Skill set up. The service messages the Mind over the Hello Minds Builder API with the owner's own Minds Connect token (conversation `kultsports-<hash of agency and Mind>`; create, send, poll history): the match, absences, both squads as `id name`, the desk's draft if there is one, the record's lines, and the reply format (one line of JSON: outcome, score, corners, cards, scorer id or "none", conviction, reason). The answer goes through the same decision path as above, with the reply's SHA-256 as evidence. Nothing is filled in for the Mind: an unreadable reply, an unknown scorer or a score that disagrees with the outcome fails the ask and locks nothing; the owner sees why, and the Mind's own words when its call couldn't be read. Checks first: the agency has a chosen Mind, the token belongs to the linked Minds account, the match is open, the picks are not locked, and the lock is at least 15 s away. The token is held only by the running ask and never stored or logged. Asks are kept in memory for 30 minutes (the result is the locked prediction). Sign-in needs `conversations:create messaging:send messaging:history` as well as `email minds:list`. Code: `src/game/mind-ask.ts`, `DirectorService.askMind`, `MindsClient.ask`.
 
 A match the Mind doesn't decide plays out as before: the desk's draft locks as it stands, as a CEO pick, and doesn't count on the Mind's record.
 

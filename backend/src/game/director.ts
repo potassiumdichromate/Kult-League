@@ -1,9 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
-import { AppError, conflict, notFound, tooMany } from '../api/errors';
+import { AppError, conflict, forbidden, notFound, tooMany, upstreamUnavailable } from '../api/errors';
 import type { FootballIntel, MatchRecord, RecordSubmission } from '../clients/ai-infra';
 import { ArenaMindKeys, hashKey } from '../clients/arena-minds';
-import type { MindsGateway, MindSummary } from '../clients/minds';
+import { aliasFor, mindsSubject, type MindsGateway, type MindSummary } from '../clients/minds';
+import type { CombinedAnalysis } from './analysis';
+import { type AskMatch, matchPrompt, parseMatchCall } from './mind-ask';
 import type { MindsStore, DirectorRow } from './minds-store';
 import { Picks, picksProblems } from './picks';
 import { isoWeek, RECORD_LINES } from './rules';
@@ -26,6 +28,28 @@ import type { GameStore, MindRecord, PredictionRow } from './store';
 export const DIRECTOR_KEY_PREFIX = 'pa_mk_';
 const MAX_ACTIVE_KEYS = 3;
 const NOT_STARTED = new Set(['NS', 'TBD']);
+const ASK_TIMEOUT_MS = Number(process.env.MIND_ASK_TIMEOUT_MS ?? 90_000);
+const ASK_MIN_WAIT_MS = 15_000;
+const ASK_ACTIVE = new Set<AskStatus>(['ASKING', 'ANSWERED']);
+
+export type AskStatus = 'ASKING' | 'ANSWERED' | 'LOCKED' | 'FAILED';
+interface AskJob {
+  id: string;
+  userId: string;
+  agencyId: string;
+  fixtureId: number;
+  mindId: string;
+  mindName: string | null;
+  status: AskStatus;
+  startedAt: number;
+  sentAt: number | null;
+  replyMs: number | null;
+  reply: string | null;
+  call: (Decision & { scorerName: string | null }) | null;
+  prediction: unknown;
+  error: { code: string; message: string } | null;
+  finishedAt?: number;
+}
 
 export interface DirectorConfig {
   lockMinutesBeforeKickoff: number;
@@ -90,6 +114,9 @@ export class DirectorService {
     /** Resolves AI Arena Mind keys (`kult_mk_…`); without it only director keys work. */
     private readonly arenaMinds?: ArenaMindKeys,
   ) {}
+
+  /** "Ask my Mind" jobs, kept in memory for 30 minutes (the call itself is on the prediction and the record). */
+  private readonly asks = new Map<string, AskJob>();
 
   private async agencyIdOf(userId: string): Promise<string> {
     const agency = await this.gameStore.agencyByOwner(userId);
@@ -273,6 +300,121 @@ export class DirectorService {
         recentOutcomes: profile.recentOutcomes,
       },
       agency: { name: agency.name, level: agency.level, points: agency.points, standings: agency.standings },
+    };
+  }
+
+  // ── "Ask my Mind": the owner asks their Mind for one match's call ────
+  /**
+   * Sends the linked Mind the match over Hello Minds messaging, with the
+   * owner's own Minds Connect token, and locks its answer through decide():
+   * the same path as the Mind's Skill, so it goes on the record as
+   * `mind:<mindId>`. Runs in the background; the owner follows it with
+   * getAsk(). The token lives only in this job's closure and is never stored.
+   */
+  async askMind(userId: string, fixtureId: number, accessToken: string) {
+    if (!this.minds.ask) throw upstreamUnavailable('asking a Mind is not available here');
+    const agencyId = await this.agencyIdOf(userId);
+    const link = await this.store.link(agencyId);
+    if (!link?.mindId) throw conflict('link your Mind and choose which Mind directs first');
+    if (mindsSubject(accessToken) !== link.mindsUserId) throw forbidden('sign in with the Minds account linked to this agency');
+
+    this.pruneAsks();
+    const running = [...this.asks.values()].find((j) => j.agencyId === agencyId && j.fixtureId === fixtureId && ASK_ACTIVE.has(j.status));
+    if (running) return { ask: this.askView(running) };
+
+    const room = await this.game.fixture(userId, fixtureId);
+    if (!room.fixture.open) throw conflict('predictions for this match are closed');
+    if (room.prediction && room.prediction.status !== 'DRAFT') throw conflict('your picks for this match are already locked');
+    const ctx = await this.intel.context(fixtureId);
+    if (!ctx.predictionsOpen) throw conflict('the record for this match has closed; a Mind decides before the record locks (30 minutes before kickoff)');
+    const untilLock = new Date(room.fixture.lockAt).getTime() - this.now().getTime() - 5_000;
+    if (untilLock < ASK_MIN_WAIT_MS) throw conflict('too close to the lock to ask your Mind');
+
+    const job: AskJob = {
+      id: randomUUID(), userId, agencyId, fixtureId, mindId: link.mindId, mindName: link.mindName,
+      status: 'ASKING', startedAt: Date.now(), sentAt: null, replyMs: null, reply: null, call: null, prediction: null, error: null,
+    };
+    this.asks.set(job.id, job);
+    const timeoutMs = Math.min(ASK_TIMEOUT_MS, untilLock);
+    void this.runAsk(job, accessToken, room, ctx.squad, timeoutMs).catch((err: Error) => {
+      this.fail(job, 'failed', err instanceof AppError ? err.message : 'something went wrong asking your Mind');
+      if (!(err instanceof AppError)) this.log.error({ askId: job.id, err: err.message }, 'Mind ask failed');
+    });
+    return { ask: this.askView(job) };
+  }
+
+  getAsk(userId: string, askId: string) {
+    const job = this.asks.get(askId);
+    if (!job || job.userId !== userId) throw notFound('no such ask');
+    return { ask: this.askView(job) };
+  }
+
+  private async runAsk(job: AskJob, accessToken: string, room: Awaited<ReturnType<GameService['fixture']>>, squad: AskMatch['squad'], timeoutMs: number) {
+    const name = job.mindName || 'Your Mind';
+    const identity = await this.minds.identify(accessToken);
+    if (!identity.minds.some((m) => m.mindId === job.mindId)) return this.fail(job, 'mind_gone', `${name} is no longer on your Minds account`);
+    const agency = await this.game.agency(job.userId);
+    const f = room.fixture;
+    const combined = room.analysis?.combined as CombinedAnalysis | undefined;
+    const text = matchPrompt({
+      agencyName: agency.name, homeTeam: f.homeTeam, awayTeam: f.awayTeam, leagueName: f.leagueName, kickoffAt: f.kickoffAt,
+      squad, absences: room.absences,
+      desk: combined ? { summary: combined.summary, picks: combined.picks } : null,
+      lines: RECORD_LINES,
+    });
+    const reply = await this.minds.ask!(accessToken, {
+      alias: aliasFor('kultsports', job.agencyId, job.mindId), mindId: job.mindId, text, timeoutMs,
+      onSent: () => { job.sentAt = Date.now(); },
+    });
+    if (!reply) return this.fail(job, 'no_reply', `${name} didn't answer before the deadline`);
+    job.reply = reply.text.slice(0, 2_000);
+    job.replyMs = reply.ms;
+    const parsed = parseMatchCall(reply.text, squad);
+    if (!parsed.ok) return this.fail(job, 'unreadable', `Couldn't read ${name}'s call: ${parsed.problem}`);
+    const scorer = parsed.decision.picks.scorerId ? squad.find((p) => p.id === parsed.decision.picks.scorerId)?.name ?? null : null;
+    job.call = { ...parsed.decision, scorerName: scorer };
+    job.status = 'ANSWERED';
+    const hash = createHash('sha256').update(reply.text, 'utf8').digest('hex');
+    const decision: Decision = { ...parsed.decision, evidence: [`Asked by its owner through Hello Minds messaging; reply sha256 ${hash}`] };
+    try {
+      const out = await this.decide({ keyId: 'minds-ask', agencyId: job.agencyId, ownerUserId: job.userId, mindId: job.mindId, mindName: job.mindName }, job.fixtureId, decision);
+      job.prediction = out.prediction;
+      job.status = 'LOCKED';
+      job.finishedAt = Date.now();
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      this.fail(job, err.statusCode === 409 ? 'closed' : 'refused', err.message);
+    }
+  }
+
+  private fail(job: AskJob, code: string, message: string) {
+    if (job.status === 'LOCKED' || job.status === 'FAILED') return;
+    job.status = 'FAILED';
+    job.error = { code, message };
+    job.finishedAt = Date.now();
+  }
+
+  private pruneAsks() {
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [id, j] of this.asks) if (j.startedAt < cutoff) this.asks.delete(id);
+  }
+
+  private askView(j: AskJob) {
+    // A job that outlived any possible deadline (say, the process was busy) shows as failed.
+    const stale = ASK_ACTIVE.has(j.status) && Date.now() - j.startedAt > ASK_TIMEOUT_MS + 60_000;
+    return {
+      id: j.id,
+      fixtureId: j.fixtureId,
+      mind: { mindId: j.mindId, name: j.mindName, agentId: `mind:${j.mindId}` },
+      status: stale ? 'FAILED' : j.status,
+      startedAt: j.startedAt,
+      sentAt: j.sentAt,
+      replyMs: j.replyMs,
+      call: j.call,
+      prediction: j.prediction,
+      error: stale ? { code: 'stale', message: 'This ask stopped; try again' } : j.error,
+      // The Mind's own words, shown to its owner only when its call couldn't be read.
+      reply: j.error?.code === 'unreadable' ? j.reply : null,
     };
   }
 

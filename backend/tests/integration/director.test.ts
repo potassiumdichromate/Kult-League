@@ -7,7 +7,7 @@ import { AppError, unauthorized, upstreamUnavailable } from '../../src/api/error
 import type { ArenaGateway, ArenaIdentity } from '../../src/clients/ai-arena';
 import type { FixtureContext, FootballIntel, MatchOutcome, MatchRecord, RecordProfile, RecordSubmission, Specialty } from '../../src/clients/ai-infra';
 import type { ArenaMind, ArenaMindKeys } from '../../src/clients/arena-minds';
-import type { MindsGateway, MindsIdentity } from '../../src/clients/minds';
+import type { MindAsk, MindReply, MindsGateway, MindsIdentity } from '../../src/clients/minds';
 import { DirectorService } from '../../src/game/director';
 import { MindsStore } from '../../src/game/minds-store';
 import { GameService } from '../../src/game/service';
@@ -75,12 +75,23 @@ class StubArenaMinds implements ArenaMindKeys {
 
 class StubMinds implements MindsGateway {
   accounts = new Map<string, MindsIdentity>();
+  /** What the Mind answers "Ask my Mind" with; null = it never answers. */
+  reply: string | null = '{"outcome":"AWAY","score":"0-2","corners":8,"cards":5,"scorer":"Cole Test","conviction":"high","reason":"Chelsea press high and Arsenal miss their centre-back."}';
+  asked: Array<{ token: string; q: MindAsk }> = [];
   async identify(token: string) {
     const a = this.accounts.get(token);
     if (!a) throw unauthorized('Hello Minds rejected the sign-in; sign in with Minds again');
     return a;
   }
+  async ask(token: string, q: MindAsk): Promise<MindReply | null> {
+    this.asked.push({ token, q });
+    q.onSent?.();
+    await new Promise((r) => setTimeout(r, 20));
+    return this.reply === null ? null : { text: this.reply, fingerprint: 'fp-1', ms: 20 };
+  }
 }
+
+const jwtFor = (sub: string) => `${Buffer.from('{"alg":"RS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({ sub })).toString('base64url')}.signature-xyz`;
 
 describe.skipIf(!url)('Mind directors (end to end, Postgres)', () => {
   let pool: Pool;
@@ -278,5 +289,91 @@ describe.skipIf(!url)('Mind directors (end to end, Postgres)', () => {
     const spec = (await call('GET', '/v1/director/openapi.json')).body;
     expect(spec.servers[0].url).toBe('https://api.example.test');
     expect(Object.keys(spec.paths)).toContain('/v1/director/fixtures/{id}/decision');
+  });
+
+  const settle = async (who: string, askId: string) => {
+    for (let i = 0; i < 100; i++) {
+      const a = (await call('GET', `/v1/agency/mind/asks/${askId}`, { user: who })).body.ask;
+      if (a.status === 'LOCKED' || a.status === 'FAILED') return a;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error('ask never finished');
+  };
+  const newOwner = async (who: string, mindsUserId: string, mindId: string, mindName: string) => {
+    arena.users.set(`arena-token-${who}-0123456789x`, { userId: `user-${who}`, walletAddress: '0xd', username: who, agents: [{ id: `agent-${who}`, name: who, clan: null, archetype: null, evolutionStage: null, eloRating: null, isRetired: false }] });
+    tokens[who] = (await call('POST', '/v1/auth/session', undefined, { aiArenaToken: `arena-token-${who}-0123456789x` })).body.token;
+    expect((await call('POST', '/v1/agency', { user: who }, { name: `${who} FC`, ceoAgentId: `agent-${who}` })).status).toBe(201);
+    const token = jwtFor(mindsUserId);
+    minds.accounts.set(token, { mindsUserId, minds: [{ mindId, name: mindName, email: null, model: 'm' }] });
+    expect((await call('POST', '/v1/agency/mind', { user: who }, { accessToken: token })).body.mind.mindId).toBe(mindId);
+    return token;
+  };
+
+  it('10. Ask my Mind: the Mind is messaged the match and its answer is locked as its call', async () => {
+    clock = new Date('2026-10-01T09:00:00Z');
+    intel.outcome = null;
+    const token = await newOwner('erin', 'mu-erin', 'e-mind', 'Atlas');
+    const path = '/v1/agency/mind/ask';
+    expect((await call('POST', path, undefined, { fixtureId: FIXTURE_ID, accessToken: token })).status).toBe(401);
+    expect((await call('POST', path, { user: 'erin' }, { fixtureId: FIXTURE_ID, accessToken: jwtFor('mu-someone-else') })).status).toBe(403);
+    expect((await call('POST', path, { user: 'alice' }, { fixtureId: FIXTURE_ID, accessToken: token })).status).toBe(409); // alice unlinked her Mind in 7
+
+    const before = record.submissions.length;
+    const started = await call('POST', path, { user: 'erin' }, { fixtureId: FIXTURE_ID, accessToken: token });
+    expect(started.status).toBe(202);
+    expect(started.body.ask).toMatchObject({ status: 'ASKING', mind: { mindId: 'e-mind', name: 'Atlas', agentId: 'mind:e-mind' } });
+    expect((await call('GET', `/v1/agency/mind/asks/${started.body.ask.id}`, { user: 'bob' })).status).toBe(404); // owners only
+
+    const done = await settle('erin', started.body.ask.id);
+    expect(done).toMatchObject({
+      status: 'LOCKED', error: null, reply: null, replyMs: 20,
+      call: { picks: { outcome: 'AWAY', score: { home: 0, away: 2 }, corners: 8, cards: 5, scorerId: '2001' }, scorerName: 'Cole Test', conviction: 'HIGH' },
+      prediction: { status: 'LOCKED', decidedBy: 'mind', picks: { outcome: 'AWAY', scorerName: 'Cole Test' }, mindDecision: { mindId: 'e-mind', record: { status: 'recorded', agentId: 'mind:e-mind' } } },
+    });
+    expect(done.sentAt).toBeGreaterThan(0);
+
+    // What the Mind was sent: the match, the squads with ids, the record's lines, one JSON line back.
+    const q = minds.asked.at(-1)!.q;
+    expect(q).toMatchObject({ mindId: 'e-mind' });
+    expect(q.alias).toMatch(/^kultsports-[0-9a-f]{32}$/);
+    for (const bit of ['Arsenal (home) vs Chelsea (away)', '1001 Bukayo Test', '2001 Cole Test', 'Injured Defender', '9.5 corners and 4.5 cards', '"outcome":"HOME|DRAW|AWAY"']) expect(q.text).toContain(bit);
+
+    // On the record as the Mind, with the reply's hash as evidence.
+    expect(record.submissions).toHaveLength(before + 1);
+    expect(record.submissions.at(-1)!.s).toMatchObject({ agent: { id: 'mind:e-mind', name: 'Atlas' }, conviction: 'HIGH', rationale: 'Chelsea press high and Arsenal miss their centre-back.' });
+    expect(record.submissions.at(-1)!.s.evidence[0]).toMatch(/^Asked by its owner through Hello Minds messaging; reply sha256 [0-9a-f]{64}$/);
+
+    // Final: asking again is refused.
+    expect((await call('POST', path, { user: 'erin' }, { fixtureId: FIXTURE_ID, accessToken: token })).status).toBe(409);
+  });
+
+  it('11. a Mind that answers badly or not at all locks nothing', async () => {
+    const token = await newOwner('fay', 'mu-fay', 'f-mind', 'Fay Mind');
+    const path = '/v1/agency/mind/ask';
+    minds.reply = 'I think Arsenal edge it, maybe 2-1?';
+    const bad = await settle('fay', (await call('POST', path, { user: 'fay' }, { fixtureId: FIXTURE_ID, accessToken: token })).body.ask.id);
+    expect(bad).toMatchObject({ status: 'FAILED', error: { code: 'unreadable' }, reply: 'I think Arsenal edge it, maybe 2-1?', prediction: null });
+
+    minds.reply = '{"outcome":"HOME","score":"2-1","corners":10,"cards":4,"scorer":"Somebody Else","conviction":"low","reason":"x"}';
+    const unknown = await settle('fay', (await call('POST', path, { user: 'fay' }, { fixtureId: FIXTURE_ID, accessToken: token })).body.ask.id);
+    expect(unknown.error).toMatchObject({ code: 'unreadable', message: expect.stringMatching(/not in either squad/) });
+
+    minds.reply = '{"outcome":"AWAY","score":"2-1","corners":10,"cards":4,"scorer":"none","conviction":"low","reason":"x"}';
+    const disagree = await settle('fay', (await call('POST', path, { user: 'fay' }, { fixtureId: FIXTURE_ID, accessToken: token })).body.ask.id);
+    expect(disagree).toMatchObject({ status: 'FAILED', error: { code: 'refused', message: expect.stringMatching(/agree with the outcome/) } });
+
+    minds.reply = null;
+    const silent = await settle('fay', (await call('POST', path, { user: 'fay' }, { fixtureId: FIXTURE_ID, accessToken: token })).body.ask.id);
+    expect(silent).toMatchObject({ status: 'FAILED', error: { code: 'no_reply' } });
+
+    expect((await call('GET', `/v1/fixtures/${FIXTURE_ID}`, { user: 'fay' })).body.prediction).toBeNull();
+  });
+
+  it('12. no asking once the match is too close to its lock', async () => {
+    clock = new Date('2026-10-03T13:54:50Z'); // the lock is 13:55
+    const r = await call('POST', '/v1/agency/mind/ask', { user: 'fay' }, { fixtureId: FIXTURE_ID, accessToken: jwtFor('mu-fay') });
+    expect(r.status).toBe(409);
+    expect(r.body.message).toMatch(/too close to the lock/);
+    clock = new Date('2026-10-01T09:00:00Z');
   });
 });
