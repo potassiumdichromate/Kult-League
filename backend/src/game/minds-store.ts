@@ -34,6 +34,12 @@ const keyCols = `id, prefix, created_at AS "createdAt", last_used_at AS "lastUse
 export class MindsStore {
   constructor(private readonly pool: Pool) {}
 
+  /** The name a Mind was last linked under (for its public record). */
+  async mindName(mindId: string): Promise<string | null | undefined> {
+    const { rows } = await this.pool.query<{ name: string | null }>(`SELECT mind_name AS name FROM pixel_agency.agency_minds WHERE mind_id = $1 LIMIT 1`, [mindId]);
+    return rows.length ? rows[0]!.name : undefined;
+  }
+
   async link(agencyId: string): Promise<MindLinkRow | undefined> {
     const { rows } = await this.pool.query<MindLinkRow>(`SELECT ${linkCols} FROM pixel_agency.agency_minds WHERE agency_id = $1`, [agencyId]);
     return rows[0];

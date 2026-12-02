@@ -374,6 +374,16 @@ export class GameStore {
   }
 
   /** Mind decisions not yet on the record. */
+  /** A Mind's latest locked or settled calls, newest kickoff first (any agency it directed). */
+  async mindPredictions(mindId: string, limit: number): Promise<PredictionRow[]> {
+    const { rows } = await this.pool.query<PredictionRow>(
+      `SELECT ${predictionCols} FROM pixel_agency.predictions
+       WHERE decided_by = 'mind' AND mind_id = $1 AND status IN ('LOCKED', 'SETTLED') ORDER BY kickoff_at DESC LIMIT $2`,
+      [mindId, limit],
+    );
+    return rows;
+  }
+
   async pendingRecords(limit: number): Promise<PredictionRow[]> {
     const { rows } = await this.pool.query<PredictionRow>(
       `SELECT ${predictionCols} FROM pixel_agency.predictions

@@ -376,4 +376,26 @@ describe.skipIf(!url)('Mind directors (end to end, Postgres)', () => {
     expect(r.body.message).toMatch(/too close to the lock/);
     clock = new Date('2026-10-01T09:00:00Z');
   });
+
+  it("13. a Mind's public record grades each call against the result and the 0G baseline", async () => {
+    // Erin's Mind (Atlas, e-mind) locked AWAY 0-2, 8 corners, 5 cards, Cole Test to score in 10. Full time: 0-2.
+    intel.outcome = { status: 'FINISHED', regulation: { home: 0, away: 2 }, totalCorners: 8, totalCards: 5, scorers: ['2001'] };
+    const r = await call('GET', '/v1/minds/e-mind/record');
+    expect(r.status).toBe(200);
+    expect(r.body.mind).toEqual({ mindId: 'e-mind', name: 'Atlas', agentId: 'mind:e-mind' });
+    const c = r.body.calls[0];
+    expect(c).toMatchObject({ fixtureId: FIXTURE_ID, homeTeam: 'Arsenal', awayTeam: 'Chelsea', conviction: 'HIGH', record: { status: 'recorded', agentId: 'mind:e-mind' }, baselineSource: '0G Compute forecast' });
+    const by = Object.fromEntries(c.grades.map((g: { market: string }) => [g.market, g]));
+    // The baseline: HOME, 2-1, Over 9.5 corners, Over 4.5 cards, Bukayo Test.
+    expect(by.result).toEqual({ market: 'result', mind: 'AWAY', mindHit: true, baseline: 'HOME', baselineHit: false, actual: 'AWAY' });
+    expect(by.score).toMatchObject({ mind: '0-2', mindHit: true, baseline: '2-1', baselineHit: false, actual: '0-2' });
+    expect(by.totalCorners).toMatchObject({ mind: 'Under 9.5', mindHit: true, baseline: 'Over 9.5', baselineHit: false, actual: 'Under 9.5' });
+    expect(by.totalCards).toMatchObject({ mind: 'Over 4.5', mindHit: true, baseline: 'Over 4.5', baselineHit: true });
+    expect(by.scorer).toMatchObject({ mind: 'Cole Test', mindHit: true, baseline: 'Bukayo Test', baselineHit: false, actual: 'Cole Test' });
+    expect(c.tally).toEqual({ mind: 5, baseline: 1, graded: 5 });
+    expect(r.body.career.vsBaseline[0]).toMatchObject({ market: 'result', baselineHitRate: 1 });
+    expect((await call('GET', '/v1/minds/nobody-here/record')).status).toBe(404);
+    expect((await call('GET', '/v1/minds/bad%20id/record')).status).toBe(400);
+    intel.outcome = null;
+  });
 });

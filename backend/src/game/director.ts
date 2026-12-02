@@ -7,6 +7,7 @@ import { aliasFor, mindsSubject, type MindsGateway, type MindSummary } from '../
 import type { CombinedAnalysis } from './analysis';
 import { type AskMatch, matchPrompt, parseMatchCall } from './mind-ask';
 import type { MindsStore, DirectorRow } from './minds-store';
+import { baselinePicks, gradeAgainstBaseline, tally } from './mind-record';
 import { Picks, picksProblems } from './picks';
 import { isoWeek, RECORD_LINES } from './rules';
 import type { GameService } from './service';
@@ -283,6 +284,47 @@ export class DirectorService {
       else missed++;
     }
     return { recorded, missed, pending };
+  }
+
+  // ── A Mind's public record (Kult Sports' match room, Kult World's Agent Passport) ──
+  private readonly publicRecords = new Map<string, { at: number; value: unknown }>();
+  /**
+   * Its latest calls, each graded market by market against the result and the
+   * 0G baseline, and its career against the baseline from ai-infrastructure.
+   * Public: the record is public on ai-infrastructure already. Cached a minute.
+   */
+  async publicRecord(mindId: string) {
+    const hit = this.publicRecords.get(mindId);
+    if (hit && this.now().getTime() - hit.at < 60_000) return hit.value;
+    const name = await this.store.mindName(mindId);
+    const rows = await this.gameStore.mindPredictions(mindId, 5);
+    if (name === undefined && !rows.length) throw notFound('no such Mind on Kult Sports');
+    const agentId = `mind:${mindId}`;
+    const [profile, calls] = await Promise.all([
+      this.record.profile(agentId).catch(() => null),
+      Promise.all(rows.map(async (p) => {
+        const ctx = await this.intel.context(p.fixtureId).catch(() => null);
+        const names = new Map((ctx?.squad ?? []).map((s) => [s.id, s.name]));
+        if (p.picks.scorerId && p.picks.scorerName) names.set(p.picks.scorerId, p.picks.scorerName);
+        const base = ctx?.forecast ? baselinePicks(ctx.forecast) : null;
+        const grades = gradeAgainstBaseline(toRecordPicks(p.picks), base, ctx?.outcome ?? null, (id) => names.get(id) ?? id);
+        return {
+          fixtureId: p.fixtureId, homeTeam: p.homeTeam, awayTeam: p.awayTeam, leagueName: p.leagueName,
+          kickoffAt: p.kickoffAt.toISOString(), lockedAt: p.lockedAt?.toISOString() ?? null, status: p.status,
+          picks: p.picks, conviction: p.record?.conviction ?? null, rationale: p.record?.rationale ?? null,
+          record: p.record ? { status: p.record.status, agentId: p.record.agentId, decisionId: p.record.decisionId ?? null } : null,
+          points: p.status === 'SETTLED' ? p.pointsX10 / 10 : null,
+          grades, tally: tally(grades), baselineSource: base ? '0G Compute forecast' : null,
+        };
+      })),
+    ]);
+    const value = {
+      mind: { mindId, name: name ?? null, agentId },
+      calls,
+      career: profile ? { byMarket: profile.record, vsBaseline: profile.baseline, calibration: profile.calibration } : null,
+    };
+    this.publicRecords.set(mindId, { at: this.now().getTime(), value });
+    return value;
   }
 
   /** The Mind's career on the record (follows the Mind across agencies and seasons), plus this agency's standing. */

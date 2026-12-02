@@ -5,7 +5,7 @@ import type { DirectorRow } from '../game/minds-store';
 import { looksLikeArenaMindKey } from '../clients/arena-minds';
 import { DirectorService, looksLikeDirectorKey } from '../game/director';
 import { directorOpenApi } from './director-openapi';
-import { parseOrThrow, unauthorized } from './errors';
+import { AppError, parseOrThrow, unauthorized } from './errors';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -68,6 +68,12 @@ export function registerDirectorRoutes(
     return director.linkMind(user(req), b.accessToken, b.mindId);
   });
   app.get('/v1/agency/mind', { preHandler: owner }, async (req) => director.mindStatus(user(req)));
+  // Public: a Mind's football record, each call graded against the result and the 0G baseline.
+  app.get('/v1/minds/:mindId/record', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req) => {
+    const { mindId } = req.params as { mindId: string };
+    if (typeof mindId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(mindId)) throw new AppError(400, 'bad_request', 'mindId is not a Mind id');
+    return director.publicRecord(mindId);
+  });
   app.delete('/v1/agency/mind', { preHandler: owner }, async (req) => director.unlink(user(req)));
   app.post('/v1/agency/mind/keys', { preHandler: owner, config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }, async (req, reply) => {
     reply.status(201);
